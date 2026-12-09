@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>台股個股融資水位 ＆ 個股期貨口數追蹤儀表板</title>
+  <meta
+    name="description"
+    content="每日盤後自動同步台灣上市櫃個股融資餘額水位、估算融資維持率（含 130% 舊制與 120% 新制追繳防線）、期交所個股期貨未平倉約當標準口數與期資比籌碼分析儀表板。"
+  />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./css/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header & Search Bar -->
+    <header class="top-header">
+      <div class="header-top-row">
+        <div class="brand-block">
+          <h1>台股個股融資水位 ＆ 個股期貨口數追蹤儀表板</h1>
+          <div class="brand-meta">
+            <span class="meta-pill">融資資料日：<strong id="badge-margin-date" class="num">--</strong></span>
+            <span class="meta-pill">期貨資料日：<strong id="badge-futures-date" class="num">--</strong></span>
+            <span class="meta-pill">最新同步：<strong id="badge-generated-at" class="num">--</strong></span>
+            <span class="meta-pill notice">2026/11/24 新制：120% 追繳線 / 130% 傳統警戒線雙軌監測</span>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <button id="refresh-live-btn" class="btn btn-primary" type="button" title="即時向 FinMind 公開 API 重新拉取目前清單最新盤後資料">
+            同步最新即時 API
+          </button>
+          <button id="share-watchlist-btn" class="btn" type="button" title="複製包含目前自選股代碼的網址">
+            分享清單網址
+          </button>
+          <button id="export-json-btn" class="btn" type="button" title="匯出目前追蹤清單 JSON">
+            匯出
+          </button>
+          <label class="btn file-btn" title="從 JSON 檔案匯入追蹤清單">
+            匯入
+            <input id="import-json-input" type="file" accept="application/json,.json" />
+          </label>
+          <button id="reset-watchlist-btn" class="btn" type="button" title="恢復為預設 10 檔標的">
+            重置預設 10 檔
+          </button>
+          <button id="theme-toggle-btn" class="btn" type="button" title="切換深色／淺色看盤主題">
+            淺色主題
+          </button>
+        </div>
+      </div>
+
+      <div class="search-bar-row">
+        <div class="search-box-wrap">
+          <div class="search-input-group">
+            <input
+              id="stock-search-input"
+              class="search-input"
+              type="text"
+              autocomplete="off"
+              placeholder="輸入股票代碼或名稱新增標的（例如：2317、長榮、鴻海、6488）..."
+              aria-label="搜尋並新增股票代碼或名稱"
+            />
+            <button id="add-stock-btn" class="btn btn-primary" type="button">加入追蹤</button>
+          </div>
+          <div id="autocomplete-menu" class="autocomplete-menu" role="listbox"></div>
+        </div>
+
+        <div class="quick-add-hints">
+          <span>快速試加：</span>
+          <button class="quick-chip" type="button" data-quick-add="2317">2317 鴻海</button>
+          <button class="quick-chip" type="button" data-quick-add="2603">2603 長榮</button>
+          <button class="quick-chip" type="button" data-quick-add="2382">2382 廣達</button>
+          <button class="quick-chip" type="button" data-quick-add="6669">6669 緯穎</button>
+          <button class="quick-chip" type="button" data-quick-add="6488">6488 環球晶</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Summary KPI Strip -->
+    <section class="kpi-strip" aria-label="追蹤清單摘要指標">
+      <div class="kpi-card">
+        <span class="kpi-label">追蹤標的總數</span>
+        <span id="kpi-total-count" class="kpi-value num">--</span>
+        <span id="kpi-ssf-count" class="kpi-sub">含個股期貨標的：-- 檔</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">維持率警戒 (&lt;130% / &lt;120%)</span>
+        <span id="kpi-alert-count" class="kpi-value num">--</span>
+        <span id="kpi-alert-sub" class="kpi-sub">低於 140% 注意：-- 檔</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">當日融資增額最大</span>
+        <span id="kpi-top-margin" class="kpi-value">--</span>
+        <span id="kpi-top-margin-sub" class="kpi-sub num">--</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">期貨未平倉增口最多</span>
+        <span id="kpi-top-fut" class="kpi-value">--</span>
+        <span id="kpi-top-fut-sub" class="kpi-sub num">--</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">籌碼沉澱訊號 (法人買＋融資減)</span>
+        <span id="kpi-stable-count" class="kpi-value num">--</span>
+        <span id="kpi-stable-sub" class="kpi-sub">近 5 日籌碼安定統計</span>
+      </div>
+    </section>
+
+    <!-- Watchlist Overview Comparison Table -->
+    <section class="panel-card" aria-label="個股融資水位與個股期貨總覽表">
+      <div class="panel-toolbar">
+        <h2 class="panel-title">
+          追蹤清單總覽比較
+          <span class="text-muted" style="font-size: 12px; font-weight: 400;">（點選列切換下方歷史走勢，點選欄標題排序）</span>
+        </h2>
+        <div class="filter-pills" role="group" aria-label="清單篩選條件">
+          <button class="pill-btn active" type="button" data-filter="all">全部標的</button>
+          <button class="pill-btn" type="button" data-filter="alert">維持率 &lt;140% 注意警戒</button>
+          <button class="pill-btn" type="button" data-filter="stable">籌碼沉澱 (法人買+融資減)</button>
+          <button class="pill-btn" type="button" data-filter="futures_up">期貨未平倉日增</button>
+        </div>
+      </div>
+
+      <div class="table-scroll">
+        <table id="watchlist-table" class="watchlist-table">
+          <thead>
+            <tr>
+              <th data-sort="stock_id">標的 (代碼 / 名稱)</th>
+              <th data-sort="close">收盤價 / 漲跌</th>
+              <th data-sort="margin_bal">融資餘額 (日/5日)</th>
+              <th data-sort="margin_pr">融資水位 (使用率/PR)</th>
+              <th data-sort="maint_ratio" class="sort-active">估算維持率 (成本/120%緩衝) ▲</th>
+              <th data-sort="equiv_std_contracts">期貨未平倉 (約當口/明細)</th>
+              <th data-sort="fut_to_margin_pct">期資比 / 價差</th>
+              <th data-sort="short_margin_ratio_pct">券資比 / 法人5日</th>
+            </tr>
+          </thead>
+          <tbody id="watchlist-tbody">
+            <tr>
+              <td colspan="8" style="text-align: center; padding: 36px; color: var(--text-muted);">
+                正在載入盤後資料...
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Selected Stock Deep Dive & Synchronized Charts -->
+    <section class="panel-card" aria-label="選中個股深度歷史走勢圖">
+      <div class="deep-dive-header">
+        <div class="deep-dive-title">
+          <h2 id="detail-stock-title">請選擇個股檢視歷史走勢</h2>
+          <span id="detail-market-badge" class="tag">--</span>
+          <span id="detail-maint-badge" class="maint-badge none">--</span>
+          <span id="detail-signals" style="display: inline-flex; gap: 6px;"></span>
+        </div>
+
+        <div class="timeframe-group" role="group" aria-label="歷史時間區間">
+          <button class="pill-btn" type="button" data-days="20">1個月</button>
+          <button class="pill-btn active" type="button" data-days="60">1季</button>
+          <button class="pill-btn" type="button" data-days="120">半年</button>
+          <button class="pill-btn" type="button" data-days="250">1年</button>
+        </div>
+      </div>
+
+      <div id="detail-metrics-grid" class="detail-metrics-grid"></div>
+
+      <div class="charts-stack">
+        <div class="chart-pane">
+          <div class="chart-pane-header">
+            <span class="chart-pane-title">1. 股價走勢 ＆ 滾動估算融資成本線 / 130% 舊制警戒 / 120% 新制追繳防線</span>
+          </div>
+          <div id="chart-price-cost" class="chart-canvas"></div>
+        </div>
+
+        <div class="chart-pane">
+          <div class="chart-pane-header">
+            <span class="chart-pane-title">2. 過往融資餘額水位 (張) ＆ 估算個股維持率 (%) 趨勢對照</span>
+          </div>
+          <div id="chart-margin-maint" class="chart-canvas tall"></div>
+        </div>
+
+        <div class="chart-pane">
+          <div class="chart-pane-header">
+            <span id="pane3-title" class="chart-pane-title">3. 個股期貨未平倉約當標準口數（標準＋小型）＆ 期資比 (%)</span>
+            <div class="filter-pills" role="group" aria-label="第三圖表檢視模式">
+              <button id="pane3-mode-futures" class="pill-btn active" type="button" data-pane3="futures">
+                期貨未平倉 &amp; 期資比
+              </button>
+              <button id="pane3-mode-inst" class="pill-btn" type="button" data-pane3="inst">
+                三大法人買賣超 vs 融資增減
+              </button>
+            </div>
+          </div>
+          <div id="chart-futures-chip" class="chart-canvas"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Methodology Footnote -->
+    <footer class="methodology-box">
+      <strong>指標計算與資料說明：</strong>
+      1. <strong>個股維持率估算</strong>：依近一年每日收盤/高低均價與融資買進、賣出、現金償還滾動加權計算融資成本基準 $C_t$（遇除權息或面額拆分跳空自動以參考價校正），並以上市櫃標準融資成數 6 成估算維持率 <code>收盤價 ÷ (0.6 × 融資成本) × 100%</code>。因應證交所 <strong>2026/11/24</strong> 起將整戶擔保維持率追繳門檻由 130% 調降至 120%，儀表板同時標示 <strong>130% 傳統警戒線</strong>（橘）與 <strong>120% 現行新制追繳線</strong>（紅）。
+      2. <strong>個股期貨口數與期資比</strong>：加總期交所一般交易時段全月份未平倉口數（排除夜盤與跨月價差單），依契約股數（標準期 2,000 股＝2 張；小型期 100 股＝0.1 張；調整型依實際公告股數）換算為「約當標準口數」與「約當現股張數」，再以 <code>約當現股張數 ÷ 融資餘額</code> 計算期資比，衡量期貨大戶與散戶融資槓桿消長。
+      3. <strong>每日自動更新</strong>：GitHub Actions 於每個台灣交易日盤後（16:35、21:50、22:45 CST，配合券商晚間調帳後證交所融資揭露時間）自動更新預設清單；手動新增之自選股儲存於瀏覽器 <code>localStorage</code> 並即時透過公開 API 拉取運算。
+    </footer>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

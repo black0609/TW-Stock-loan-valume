@@ -1,0 +1,334 @@
+"""Fetch daily Taiwan stock price, margin balance, institutional, and single stock futures data."""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import io
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import requests
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from scripts.calculator import compute_stock_analytics, parse_contract_specs
+
+FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
+TAIFEX_SSF_LIST_URL = "https://openapi.taifex.com.tw/v1/SSFLists"
+TAIFEX_POS_LIMIT_URL = "https://openapi.taifex.com.tw/v1/PositionLimitEquity"
+TAIFEX_SSF_ADJ_URL = "https://openapi.taifex.com.tw/v1/SSFAdjustedInfo"
+TAIFEX_DAILY_FUT_URL = "https://openapi.taifex.com.tw/v1/DailyMarketReportFut"
+TWSE_STOCK_DAY_ALL_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
+TWSE_MI_MARGN_RWD_URL = "https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?response=json&selectType=ALL"
+
+TST = dt.timezone(dt.timedelta(hours=8))
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": "TW-Stock-Loan-Futures-Dashboard/1.0"})
+
+
+def _get_with_retry(url: str, params: dict[str, Any] | None = None, timeout: int = 20, retries: int = 3) -> requests.Response:
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            resp = SESSION.get(url, params=params, timeout=timeout)
+            resp.raise_for_status()
+            return resp
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            if attempt < retries - 1:
+                time.sleep(1.2 * (attempt + 1))
+    assert last_err is not None
+    raise last_err
+
+
+def _roc_to_iso(roc_str: str) -> str | None:
+    s = str(roc_str or "").strip()
+    if len(s) == 7 and s.isdigit():
+        year = int(s[:3]) + 1911
+        return f"{year:04d}-{s[3:5]}-{s[5:7]}"
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    return None
+
+
+def _num(val: Any) -> float:
+    s = str(val or "").replace(",", "").strip()
+    if not s or s in {"-", "--", "X", "N/A"}:
+        return 0.0
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
+def fetch_finmind_dataset(dataset: str, data_id: str | None = None, start_date: str | None = None) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {"dataset": dataset}
+    if data_id:
+        params["data_id"] = data_id
+    if start_date:
+        params["start_date"] = start_date
+    resp = _get_with_retry(FINMIND_URL, params=params, timeout=25)
+    payload = resp.json()
+    if payload.get("status") != 200:
+        raise RuntimeError(f"FinMind error for {dataset} {data_id}: {payload.get('msg')}")
+    return payload.get("data", [])
+
+
+def fetch_taifex_contract_map() -> dict[str, list[dict[str, Any]]]:
+    ssf_raw = _get_with_retry(TAIFEX_SSF_LIST_URL, timeout=20).content.decode("utf-8-sig")
+    ssf_rows = list(csv.DictReader(io.StringIO(ssf_raw)))
+    pos_limits = _get_with_retry(TAIFEX_POS_LIMIT_URL, timeout=20).json()
+    adj_info = _get_with_retry(TAIFEX_SSF_ADJ_URL, timeout=20).json()
+    return parse_contract_specs(ssf_rows, pos_limits, adj_info)
+
+
+def fetch_twse_latest_patches() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Best-effort fetch of latest TWSE daily price & margin tables to patch FinMind lag."""
+    price_patch: dict[str, dict[str, Any]] = {}
+    margin_patch: dict[str, dict[str, Any]] = {}
+
+    try:
+        rows = _get_with_retry(TWSE_STOCK_DAY_ALL_URL, timeout=12).json()
+        for r in rows:
+            sid = str(r.get("Code", "")).strip()
+            iso = _roc_to_iso(r.get("Date", ""))
+            close = _num(r.get("ClosingPrice"))
+            if sid and iso and close > 0:
+                price_patch[sid] = {
+                    "date": iso,
+                    "stock_id": sid,
+                    "Trading_Volume": _num(r.get("TradeVolume")),
+                    "open": _num(r.get("OpeningPrice")) or close,
+                    "max": _num(r.get("HighestPrice")) or close,
+                    "min": _num(r.get("LowestPrice")) or close,
+                    "close": close,
+                    "spread": _num(r.get("Change")),
+                }
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] TWSE STOCK_DAY_ALL patch skipped: {exc}")
+
+    try:
+        rwd = _get_with_retry(TWSE_MI_MARGN_RWD_URL, timeout=12).json()
+        iso = _roc_to_iso(rwd.get("date", ""))
+        if iso and rwd.get("stat") == "OK":
+            for table in rwd.get("tables", []):
+                data_rows = table.get("data", [])
+                if len(data_rows) > 20:
+                    for row in data_rows:
+                        if not row or len(row) < 15:
+                            continue
+                        sid = str(row[0]).strip()
+                        if not sid:
+                            continue
+                        margin_patch[sid] = {
+                            "date": iso,
+                            "stock_id": sid,
+                            "MarginPurchaseBuy": int(_num(row[2])),
+                            "MarginPurchaseSell": int(_num(row[3])),
+                            "MarginPurchaseCashRepayment": int(_num(row[4])),
+                            "MarginPurchaseYesterdayBalance": int(_num(row[5])),
+                            "MarginPurchaseTodayBalance": int(_num(row[6])),
+                            "MarginPurchaseLimit": int(_num(row[7])),
+                            "ShortSaleBuy": int(_num(row[8])),
+                            "ShortSaleSell": int(_num(row[9])),
+                            "ShortSaleCashRepayment": int(_num(row[10])),
+                            "ShortSaleYesterdayBalance": int(_num(row[11])),
+                            "ShortSaleTodayBalance": int(_num(row[12])),
+                            "ShortSaleLimit": int(_num(row[13])),
+                        }
+                    break
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] TWSE MI_MARGN patch skipped: {exc}")
+
+    return price_patch, margin_patch
+
+
+def fetch_taifex_daily_patch(contract_codes: set[str]) -> dict[str, list[dict[str, Any]]]:
+    """Best-effort fetch of latest TAIFEX daily futures table for active stock futures codes."""
+    by_contract: dict[str, list[dict[str, Any]]] = {}
+    if not contract_codes:
+        return by_contract
+    try:
+        rows = _get_with_retry(TAIFEX_DAILY_FUT_URL, timeout=15).json()
+        for r in rows:
+            fid = str(r.get("Contract", "")).strip()
+            if fid not in contract_codes or r.get("TradingSession") != "一般":
+                continue
+            iso = _roc_to_iso(r.get("Date", ""))
+            cmonth = str(r.get("ContractMonth(Week)", "")).strip()
+            if not iso or not cmonth or "/" in cmonth:
+                continue
+            by_contract.setdefault(fid, []).append(
+                {
+                    "date": iso,
+                    "futures_id": fid,
+                    "contract_date": cmonth,
+                    "open": _num(r.get("Open")),
+                    "max": _num(r.get("High")),
+                    "min": _num(r.get("Low")),
+                    "close": _num(r.get("Last")),
+                    "volume": int(_num(r.get("Volume"))),
+                    "settlement_price": _num(r.get("SettlementPrice")),
+                    "open_interest": int(_num(r.get("OpenInterest"))),
+                    "trading_session": "position",
+                }
+            )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] TAIFEX DailyMarketReportFut patch skipped: {exc}")
+    return by_contract
+
+
+def build_stocks_index(contract_map: dict[str, list[dict[str, Any]]]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    info_rows = fetch_finmind_dataset("TaiwanStockInfo")
+    dedup: dict[str, dict[str, Any]] = {}
+    for r in info_rows:
+        sid = str(r.get("stock_id", "")).strip()
+        mkt = str(r.get("type", "")).strip().lower()
+        name = str(r.get("stock_name", "")).strip()
+        if not sid or mkt not in {"twse", "tpex"} or not name:
+            continue
+        # Keep latest entry; filter out warrants/ETNs (>6 chars unless ETF like 00631L / 00940)
+        if len(sid) > 6:
+            continue
+        market_label = "上市" if mkt == "twse" else "上櫃"
+        dedup[sid] = {
+            "stock_id": sid,
+            "name": name,
+            "market": market_label,
+            "market_type": mkt,
+            "industry": str(r.get("industry_category", "")).strip() or "其他",
+            "futures_contracts": contract_map.get(sid, []),
+        }
+
+    index_list = sorted(dedup.values(), key=lambda x: x["stock_id"])
+    return index_list, dedup
+
+
+def _merge_by_date(base_rows: list[dict[str, Any]], patch_row: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not patch_row:
+        return base_rows
+    pdate = patch_row["date"]
+    existing_dates = {r.get("date") for r in base_rows}
+    if pdate in existing_dates:
+        return base_rows
+    # Only append if patch date is newer than existing latest date
+    max_date = max((r.get("date", "") for r in base_rows), default="")
+    if pdate > max_date:
+        return base_rows + [patch_row]
+    return base_rows
+
+
+def _merge_futures(base_rows: list[dict[str, Any]], patch_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not patch_rows:
+        return base_rows
+    pdate = patch_rows[0]["date"]
+    # Check if FinMind already has position-session rows for pdate and same futures_id
+    fid = patch_rows[0]["futures_id"]
+    has_same = any(
+        r.get("date") == pdate and r.get("futures_id") == fid and r.get("trading_session") == "position"
+        for r in base_rows
+    )
+    if has_same:
+        return base_rows
+    return base_rows + patch_rows
+
+
+def main() -> None:
+    watchlist_cfg = json.loads((ROOT_DIR / "watchlist.json").read_text(encoding="utf-8"))
+    default_stocks: list[str] = [str(s).strip() for s in watchlist_cfg.get("default_stocks", []) if str(s).strip()]
+
+    print("1. Fetching TAIFEX contract specs (SSFLists, PositionLimitEquity, SSFAdjustedInfo)...")
+    contract_map = fetch_taifex_contract_map()
+    print(f"   Mapped {len(contract_map)} underlying stocks with single-stock futures.")
+
+    print("2. Fetching TaiwanStockInfo & building stocks_index.json...")
+    index_list, stock_lookup = build_stocks_index(contract_map)
+    data_dir = ROOT_DIR / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    now_tst = dt.datetime.now(TST)
+
+    (data_dir / "stocks_index.json").write_text(
+        json.dumps(
+            {
+                "generated_at": now_tst.isoformat(timespec="seconds"),
+                "count": len(index_list),
+                "stocks": index_list,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    print(f"   Saved data/stocks_index.json ({len(index_list)} stocks).")
+
+    print("3. Fetching official TWSE & TAIFEX latest-day patches...")
+    price_patch, margin_patch = fetch_twse_latest_patches()
+    needed_fut_codes = {
+        c["code"]
+        for sid in default_stocks
+        for c in stock_lookup.get(sid, {}).get("futures_contracts", [])
+    }
+    taifex_patch = fetch_taifex_daily_patch(needed_fut_codes)
+
+    start_date = (now_tst.date() - dt.timedelta(days=395)).isoformat()
+    stocks_output: dict[str, Any] = {}
+
+    print(f"4. Fetching 1Y historical data (since {start_date}) for {len(default_stocks)} default stocks...")
+    for idx, sid in enumerate(default_stocks, start=1):
+        meta = stock_lookup.get(sid)
+        if not meta:
+            raise RuntimeError(f"Stock {sid} not found in TaiwanStockInfo")
+
+        price_rows = fetch_finmind_dataset("TaiwanStockPrice", data_id=sid, start_date=start_date)
+        margin_rows = fetch_finmind_dataset("TaiwanStockMarginPurchaseShortSale", data_id=sid, start_date=start_date)
+        inst_rows = fetch_finmind_dataset("TaiwanStockInstitutionalInvestorsBuySell", data_id=sid, start_date=start_date)
+
+        price_rows = _merge_by_date(price_rows, price_patch.get(sid))
+        margin_rows = _merge_by_date(margin_rows, margin_patch.get(sid))
+
+        futures_rows: list[dict[str, Any]] = []
+        for c in meta.get("futures_contracts", []):
+            code = c["code"]
+            f_rows = fetch_finmind_dataset("TaiwanFuturesDaily", data_id=code, start_date=start_date)
+            f_rows = _merge_futures(f_rows, taifex_patch.get(code, []))
+            futures_rows.extend(f_rows)
+            time.sleep(0.15)
+
+        analytics = compute_stock_analytics(meta, price_rows, margin_rows, futures_rows, inst_rows)
+        stocks_output[sid] = analytics
+        lt = analytics["latest"]
+        print(
+            f"   [{idx:02d}/{len(default_stocks)}] {sid} {meta['name']:<6} | "
+            f"Close:{lt.get('close')} | Margin:{lt.get('margin_bal')} | "
+            f"Maint:{lt.get('maint_ratio')}% | SSF_Eq:{lt.get('equiv_std_contracts')}口"
+        )
+        time.sleep(0.2)
+
+    latest_price_date = max((v["latest"].get("price_date") or "" for v in stocks_output.values()), default="")
+    latest_margin_date = max((v["latest"].get("margin_date") or "" for v in stocks_output.values()), default="")
+    latest_futures_date = max((v["latest"].get("futures_date") or "" for v in stocks_output.values()), default="")
+
+    watchlist_payload = {
+        "generated_at": now_tst.isoformat(timespec="seconds"),
+        "latest_price_date": latest_price_date,
+        "latest_margin_date": latest_margin_date,
+        "latest_futures_date": latest_futures_date,
+        "default_stocks": default_stocks,
+        "stocks": stocks_output,
+    }
+
+    (data_dir / "watchlist_data.json").write_text(
+        json.dumps(watchlist_payload, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    print(f"5. Done! Saved data/watchlist_data.json (margin_date={latest_margin_date}, futures_date={latest_futures_date}).")
+
+
+if __name__ == "__main__":
+    main()
