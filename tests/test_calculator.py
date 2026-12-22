@@ -58,6 +58,60 @@ class TestCalculator(unittest.TestCase):
         self.assertEqual(specs["2887"][0]["shares"], 2020)
         self.assertEqual(specs["2887"][0]["type"], "adjusted")
 
+    def test_parse_contract_specs_taifex_json_schema(self):
+        ssf_json = [
+            {
+                "Contract": "CDF",
+                "UnderlyingStock": "台灣積體電路製造股份有限公司",
+                "StockCode": "2330",
+                "StockName": "台積電",
+                "Type": "上市普通股標的證券",
+            },
+            {
+                "Contract": "QFF",
+                "UnderlyingStock": "台灣積體電路製造股份有限公司",
+                "StockCode": "2330",
+                "StockName": "台積電",
+                "Type": "上市普通股標的證券",
+            },
+            {
+                "Contract": "CD1",
+                "UnderlyingStock": "台灣積體電路製造股份有限公司",
+                "StockCode": "2330",
+                "StockName": "台積電",
+                "Type": "上市普通股標的證券",
+            },
+        ]
+        pos_limits = [
+            {"Contract": "CD", "StockCode": "2330", "Individual": "8000"},
+            {
+                "Contract": "QF",
+                "StockCode": "2330",
+                "Individual": "與台積電期貨合併計算(依20口小型台積電期貨等於1口台積電期貨合併計算)",
+            },
+        ]
+        adj_info = [
+            {
+                "Contract": "CDF",
+                "StockCode": "2330",
+                "Futures/Options": "股票選擇權",
+                "UnderlyingSecurityShares": "2050",
+            },
+            {
+                "Contract": "CD1",
+                "StockCode": "2330",
+                "Futures/Options": "股票期貨",
+                "UnderlyingSecurityShares": "2020",
+            },
+        ]
+        specs = parse_contract_specs(ssf_json, pos_limits, adj_info)
+        self.assertEqual(len(specs["2330"]), 3)
+        self.assertEqual(specs["2330"][0], {"code": "CDF", "name": "台積電期貨", "type": "standard", "shares": 2000})
+        self.assertEqual(specs["2330"][1], {"code": "QFF", "name": "小型台積電期貨", "type": "mini", "shares": 100})
+        self.assertEqual(specs["2330"][2]["code"], "CD1")
+        self.assertEqual(specs["2330"][2]["type"], "adjusted")
+        self.assertEqual(specs["2330"][2]["shares"], 2020)
+
     def test_rolling_cost_split_adjustment_and_thresholds(self):
         meta = {
             "stock_id": "2327",

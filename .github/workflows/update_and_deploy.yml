@@ -18,26 +18,28 @@ permissions:
   id-token: write
 
 concurrency:
-  group: "pages-and-data"
+  group: "pages"
   cancel-in-progress: false
 
 jobs:
-  update-and-deploy:
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up Python 3.12
         if: github.event_name != 'push'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Install dependencies and fetch latest market data
         if: github.event_name != 'push'
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
         run: |
           pip install -r requirements.txt
           python3 scripts/fetch_daily_data.py
@@ -50,6 +52,7 @@ jobs:
           git add data/
           if ! git diff --staged --quiet; then
             git commit -m "chore(data): update daily margin & stock futures data [skip ci]"
+            git pull --rebase --autostash
             git push
           fi
 
@@ -60,13 +63,20 @@ jobs:
           cp -r index.html .nojekyll css js data _site/
 
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: "_site"
 
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

@@ -42,6 +42,9 @@ def parse_contract_specs(
     # Map full contract code (e.g. CM1) -> adjusted shares from SSFAdjustedInfo
     adj_shares_by_code: dict[str, float] = {}
     for row in adj_info_rows or []:
+        kind = str(row.get("Futures/Options", "")).strip()
+        if kind and kind != "股票期貨":
+            continue
         code = str(row.get("Contract", "")).strip()
         shares = _to_float(row.get("UnderlyingSecurityShares"), 0.0)
         if code and shares > 0:
@@ -51,9 +54,9 @@ def parse_contract_specs(
     seen: set[tuple[str, str]] = set()
 
     for row in ssf_csv_rows or []:
-        code = str(row.get("股票期貨商品代碼", "")).strip()
-        sid = str(row.get("證券代號", "")).strip()
-        short_name = str(row.get("標的證券簡稱", "")).strip()
+        code = str(row.get("Contract") or row.get("股票期貨商品代碼") or "").strip()
+        sid = str(row.get("StockCode") or row.get("證券代號") or "").strip()
+        short_name = str(row.get("StockName") or row.get("標的證券簡稱") or "").strip()
         if not code or not sid or (sid, code) in seen:
             continue
         seen.add((sid, code))
